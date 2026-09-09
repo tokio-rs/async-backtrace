@@ -37,6 +37,18 @@ impl PinnedDrop for Frame {
         let this = this.into_ref().get_ref();
 
         if let Some(parent) = this.parent() {
+            let root = parent.root();
+
+            // guards the brief pointer-splice below;
+            // safe to lock unconditionally since this is never held across a poll or 
+            // blocking call
+
+            let _guard = root.list_lock().map(|list_lock| match list_lock.lock() {
+                        Ok(guard) => guard,
+                        Err(err) => err.into_inner(),
+                    });
+            
+
             // remove this frame as a child of its parent
             unsafe {
                 parent.children.with_mut(|children| (*children).remove(this.into()));
@@ -93,6 +105,7 @@ enum Kind {
         /// [children][Frame::children] or [siblings][Frame::siblings] of this
         /// frame.
         mutex: Mutex<()>,
+        list_lock: Mutex<()>,
     },
     /// The frame is *not* the root node of its tree.
     Node {
@@ -150,7 +163,7 @@ impl Frame {
 
             // If this is the root frame, lock its children. This lock is inherited by
             // `f()`.
-            let maybe_mutex_guard = if let Kind::Root { mutex } = &frame.kind {
+            let maybe_mutex_guard = if let Kind::Root { mutex,.. } = &frame.kind {
                 // Ignore poisoning. This is fine, since absolutely nothing between this line,
                 // and the execution of `drop(maybe_mutex_guard)` can unwind-panic, *except* for
                 // the execution of the user-provided function `f`. An unwind-panic of `f` will
@@ -224,6 +237,14 @@ impl Frame {
                 *self.as_mut().project().kind = Kind::node(parent);
                 // ...and its parent should be notified that is has a new child.
                 let this = NonNull::from(self.into_ref().get_ref());
+                // Guards the brief pointer-splice below against a concurrent `push_front`
+                // on another thread (see `Frame::initialize_unchecked`). Safe to lock
+                // unconditionally: never held across a poll or blocking call.
+                let root = parent.root();
+                let _guard = root.list_lock().map(|list_lock| match list_lock.lock() {
+                    Ok(guard) => guard,
+                    Err(err) => err.into_inner(),                    
+                });
                 parent
                     .children
                     .with_mut(|children| (*children).push_front(this));
@@ -266,8 +287,19 @@ impl Frame {
 
     /// Produces the mutex (if any) guarding this frame's children.
     pub(crate) fn mutex(&self) -> Option<&Mutex<()>> {
-        if let Kind::Root { mutex } = &self.kind {
+        if let Kind::Root { mutex ,..} = &self.kind {
             Some(mutex)
+        } else {
+            None
+        }
+    }
+
+    /// Produces the lock (if any) guarding splices of this tree's `children`/`siblings`
+    /// pointers. Unlike [`mutex`][Frame::mutex], this is held only briefly around a single
+    /// splice, never across a poll or blocking call.
+    pub(crate) fn list_lock(&self) -> Option<&Mutex<()>> {
+        if let Kind::Root { list_lock, .. } = &self.kind {
+            Some(list_lock)
         } else {
             None
         }
@@ -459,6 +491,7 @@ impl Kind {
     fn root() -> Self {
         Kind::Root {
             mutex: Mutex::new(()),
+            list_lock: Mutex::new(()),
         }
     }
 
