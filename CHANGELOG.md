@@ -2,6 +2,9 @@
 
 ## [Unreleased] - ReleaseDate
 
+### Fixed
+- `#[framed]` no longer emits `unsafe async fn` for `async unsafe fn`, which does not compile
+
 ## [0.2.7] - 2024-02-19
 
 ### Changed
